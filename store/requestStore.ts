@@ -80,14 +80,15 @@ export const useRequestStore = create<RequestState>((set, get) => ({
   acceptRequest: async (requestId, workerId, workerName, rating) => {
     set({ loading: true });
     try {
-      await firestoreService.updateRequestStatus(requestId, 'accepted', {
-        acceptedProviderId: workerId,
-        estimatedArrivalMins: 8,
-        acceptedAt: new Date(),
-      });
+      const result = await firestoreService.acceptRequestAtomic(requestId, workerId);
+      if (!result.success) {
+        set({ loading: false, error: result.reason || 'Failed to accept request.' });
+        throw new Error(result.reason || 'Job was already accepted by another provider.');
+      }
       set({ loading: false });
     } catch (e: any) {
       set({ loading: false, error: e?.message || 'Failed to accept request.' });
+      throw e;
     }
   },
 

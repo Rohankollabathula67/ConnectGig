@@ -3,15 +3,34 @@
  * Bottom tab bar with 5 tabs, center elevated map pin button
  */
 
-import React from 'react';
-import { Tabs } from 'expo-router';
+import React, { useEffect } from 'react';
+import { router, Tabs } from 'expo-router';
 import { StyleSheet, View } from 'react-native';
 import { Home, CalendarDays, MapPin, MessageCircle, User } from 'lucide-react-native';
 import { Colors } from '../../constants/colors';
 import { Typography } from '../../constants/typography';
 import { Shadows, Layout } from '../../constants/spacing';
+import { useAuthStore } from '../../store/authStore';
 
 export default function ClientLayout() {
+  const { user, isAuthenticated, ready } = useAuthStore();
+
+  useEffect(() => {
+    if (!ready) return;
+    if (!isAuthenticated || !user) {
+      router.replace('/(auth)/onboarding');
+    } else if (user.role === 'provider') {
+      if (user.verificationStatus && user.verificationStatus !== 'verified') {
+        router.replace('/verification-status');
+      } else {
+        router.replace('/(worker)/dashboard');
+      }
+    }
+  }, [isAuthenticated, user?.role, user?.verificationStatus, ready]);
+
+  if (!ready || !isAuthenticated || user?.role !== 'client') {
+    return null;
+  }
   return (
     <Tabs
       screenOptions={{

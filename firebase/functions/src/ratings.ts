@@ -1,6 +1,7 @@
 /**
  * ConnectGig — Bidirectional Ratings Aggregator (§7.0)
  * Aggregates average star reviews on provider profiles when ratings change.
+ * Uses atomic transactions and running sum/count (O(1)) instead of full collection scans.
  */
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
@@ -14,7 +15,8 @@ if (admin.apps.length === 0) {
 const db = admin.firestore();
 
 /**
- * Recalculates average rating and total feedback counts on review additions.
+ * Recalculates average rating and total feedback counts on review additions/modifications.
+ * Scalable O(1) atomic transactional update.
  */
 export const aggregateProviderRatings = onDocumentWritten(
   'ratings/{ratingId}',
@@ -22,51 +24,70 @@ export const aggregateProviderRatings = onDocumentWritten(
     const snap = event.data;
     if (!snap) return;
 
-    // Retrieve providerId from either old or new rating document
-    const ratingData = snap.after.exists ? snap.after.data() : snap.before.data();
+    const beforeSnap = snap.before;
+    const afterSnap = snap.after;
+
+    const isCreated = !beforeSnap.exists && afterSnap.exists;
+    const isDeleted = beforeSnap.exists && !afterSnap.exists;
+    const isUpdated = beforeSnap.exists && afterSnap.exists;
+
+    const ratingData = afterSnap.exists ? afterSnap.data() : beforeSnap.data();
     if (!ratingData) return;
 
-    const providerId = ratingData.providerId;
-    if (!providerId) return;
+    // Support both providerId and targetUserId fields
+    const providerId = ratingData.providerId || ratingData.targetUserId || ratingData.toUserId;
+    if (!providerId) {
+      console.warn('[Ratings Engine] Rating document missing providerId reference.');
+      return;
+    }
 
-    console.log(`[Ratings Engine] Recalculating ratings profile for provider ${providerId}.`);
+    const providerRef = db.collection('providers').doc(providerId);
 
     try {
-      // Query all review documents for this provider
-      const ratingsQuery = db
-        .collection('ratings')
-        .where('providerId', '==', providerId);
+      await db.runTransaction(async (transaction) => {
+        const providerDoc = await transaction.get(providerRef);
+        if (!providerDoc.exists) {
+          console.warn(`[Ratings Engine] Provider ${providerId} does not exist.`);
+          return;
+        }
 
-      const snapshot = await ratingsQuery.get();
+        const providerData = providerDoc.data() || {};
+        let currentCount = Number(providerData.totalRatingsCount) || 0;
+        let currentSum =
+          Number(providerData.ratingSum) ||
+          (providerData.avgRating ? Number(providerData.avgRating) * currentCount : 0);
 
-      if (snapshot.empty) {
-        // Reset to default values if no reviews remain
-        await db.collection('providers').doc(providerId).update({
-          avgRating: 5.0,
-          totalRatingsCount: 0,
+        if (isCreated) {
+          const newScore = Number(afterSnap.data()?.score || afterSnap.data()?.rating || 5);
+          currentCount += 1;
+          currentSum += newScore;
+        } else if (isDeleted) {
+          const oldScore = Number(beforeSnap.data()?.score || beforeSnap.data()?.rating || 5);
+          currentCount = Math.max(0, currentCount - 1);
+          currentSum = Math.max(0, currentSum - oldScore);
+        } else if (isUpdated) {
+          const oldScore = Number(beforeSnap.data()?.score || beforeSnap.data()?.rating || 5);
+          const newScore = Number(afterSnap.data()?.score || afterSnap.data()?.rating || 5);
+          currentSum = currentSum - oldScore + newScore;
+        }
+
+        const avgRating =
+          currentCount > 0 ? parseFloat((currentSum / currentCount).toFixed(2)) : 5.0;
+
+        transaction.update(providerRef, {
+          avgRating,
+          rating: avgRating,
+          totalRatingsCount: currentCount,
+          ratingSum: currentSum,
+          lastRatingUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
-        return;
-      }
 
-      let totalScore = 0;
-      const count = snapshot.size;
-
-      snapshot.docs.forEach((doc) => {
-        const data = doc.data();
-        totalScore += data.score || 5;
+        console.log(
+          `[Ratings Engine] Atomically updated provider ${providerId}: avgRating=${avgRating}, totalCount=${currentCount}.`
+        );
       });
-
-      const avgRating = parseFloat((totalScore / count).toFixed(2));
-
-      // Update provider document with correct aggregated stats
-      await db.collection('providers').doc(providerId).update({
-        avgRating,
-        totalRatingsCount: count,
-      });
-
-      console.log(`[Ratings Engine] Provider ${providerId} updated with average rating: ${avgRating} across ${count} reviews.`);
     } catch (error) {
-      console.error(`[Ratings Engine] Failed to aggregate ratings for provider ${providerId}:`, error);
+      console.error(`[Ratings Engine] Failed to atomically aggregate ratings for provider ${providerId}:`, error);
     }
   }
 );

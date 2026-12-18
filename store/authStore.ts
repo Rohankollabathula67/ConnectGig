@@ -10,6 +10,9 @@ import { authService, AuthSession, ConfirmationResult } from '../services/auth';
 import { db } from '../services/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import type { UserRole } from '../types/user';
+import { useRequestStore } from './requestStore';
+import { useNotificationStore } from './notificationStore';
+import { useLocationStore } from './locationStore';
 
 interface AuthState {
   user: AuthSession | null;
@@ -50,6 +53,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   initAuthListener: () => {
     const unsubscribe = authService.onAuthStateChanged(async (uid) => {
       if (!uid) {
+        // Clean up listeners on session terminate
+        useRequestStore.getState().unsubscribeFromActiveRequest();
+        useNotificationStore.getState().unsubscribeFromNotifications();
+        useLocationStore.getState().stopTracking();
         set({ user: null, isAuthenticated: false, loading: false, ready: true });
         return;
       }
@@ -59,14 +66,32 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const snap = await getDoc(doc(db, 'users', uid));
         if (snap.exists()) {
           const data = snap.data() as any;
+          let verificationStatus = data.verificationStatus;
+
+          // If provider, check verificationStatus in providers collection
+          if (data.role === 'provider') {
+            try {
+              const providerSnap = await getDoc(doc(db, 'providers', uid));
+              if (providerSnap.exists()) {
+                verificationStatus = providerSnap.data()?.verificationStatus || 'pending';
+              } else {
+                verificationStatus = 'pending';
+              }
+            } catch (pErr) {
+              console.warn('[AuthStore] Could not fetch provider profile:', pErr);
+              verificationStatus = 'pending';
+            }
+          }
+
           set({
             user: {
               uid,
-              phoneNumber:    data.phone || '',
-              role:           data.role,
-              displayName:    data.name,
-              isNewUser:      false,
+              phoneNumber: data.phone || '',
+              role: data.role,
+              displayName: data.name,
+              isNewUser: false,
               profilePhotoUrl: data.profilePhotoUrl,
+              verificationStatus,
             },
             isAuthenticated: true,
             loading: false,
@@ -152,6 +177,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   logout: async () => {
     set({ loading: true });
     try {
+      useRequestStore.getState().unsubscribeFromActiveRequest();
+      useNotificationStore.getState().unsubscribeFromNotifications();
+      useLocationStore.getState().stopTracking();
       await authService.signOut();
       set({ user: null, isAuthenticated: false, loading: false, error: null, confirmationResult: null });
     } catch (e: any) {
@@ -164,6 +192,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ loading: true });
     const { user } = get();
     try {
+      useRequestStore.getState().unsubscribeFromActiveRequest();
+      useNotificationStore.getState().unsubscribeFromNotifications();
+      useLocationStore.getState().stopTracking();
       if (user?.uid) {
         await authService.deleteAccount(user.uid, user.phoneNumber);
       }

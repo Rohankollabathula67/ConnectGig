@@ -2,6 +2,7 @@
  * ConnectGig — Live Job Tracking Screen (§3.8, §2.1)
  * Integrates CustomMapView showing real-time GPS user position,
  * worker position, and the routing polyline connecting them.
+ * Adapts dynamically for Client and Worker roles with throttled GPS streaming.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -9,7 +10,17 @@ import { Pressable, StyleSheet, Text, View, Alert, Image, Linking, ActivityIndic
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { safeGoBack } from '../utils/navigation';
-import { ChevronLeft, Phone, MessageCircle, Languages, HelpCircle, Clock, CreditCard } from 'lucide-react-native';
+import {
+  ChevronLeft,
+  Phone,
+  MessageCircle,
+  Languages,
+  HelpCircle,
+  Clock,
+  CreditCard,
+  CheckCircle,
+  MapPin,
+} from 'lucide-react-native';
 import { Colors } from '../constants/colors';
 import { Spacing, Radii, Shadows } from '../constants/spacing';
 import { Typography } from '../constants/typography';
@@ -23,60 +34,123 @@ import { useRequestStore } from '../store/requestStore';
 import { useLocationStore } from '../store/locationStore';
 import { paymentsService } from '../services/payments';
 import { analyticsService } from '../services/analytics';
+import { firestoreService } from '../services/firestore';
 import { formatCurrency } from '../utils/currency';
 
 export default function JobTrackingScreen() {
-  const { location } = useLocation();
+  const { location, startWatchingLocation, syncWorkerLocationThrottled } = useLocation();
   const user = useAuthStore((state) => state.user);
+  const isWorker = user?.role === 'provider';
+
   const { 
     activeRequest, 
     subscribeToActiveRequest, 
     unsubscribeFromActiveRequest, 
     completeRequest 
   } = useRequestStore();
+
   const { 
     userLocation, 
     setUserLocation, 
     workerLocation, 
+    setWorkerLocation,
     startSimulatedTracking, 
     stopTracking 
   } = useLocationStore();
 
-  const clientId = user?.uid || 'mock-client-uid';
+  const [paying, setPaying] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
 
-  const providerName = activeRequest?.acceptedProviderId ? 'Marcus Rivera' : 'Marcus J.';
+  const providerName = activeRequest?.acceptedProviderId ? 'Marcus Rivera' : 'Service Pro';
   const providerRating = 4.9;
   const estimatedArrivalMins = 8;
 
-
+  // 1. Set initial GPS location
   useEffect(() => {
     if (location) {
-      setUserLocation(location);
+      if (isWorker) {
+        setWorkerLocation(location);
+      } else {
+        setUserLocation(location);
+      }
     }
-  }, [location]);
+  }, [location, isWorker]);
 
+  // 2. Subscribe to active request based on role with clean unmount
   useEffect(() => {
-    subscribeToActiveRequest(clientId, 'client');
+    if (!user?.uid) return;
+    const role = isWorker ? 'worker' : 'client';
+    subscribeToActiveRequest(user.uid, role);
+
     return () => {
       unsubscribeFromActiveRequest();
       stopTracking();
     };
-  }, []);
+  }, [user?.uid, isWorker]);
 
+  // 3. Worker GPS: Watch position with throttling and sync to Firestore
   useEffect(() => {
-    if (activeRequest?.status === 'accepted' && location) {
-      // Start moving the worker pin closer to client's GPS coordinate
-      const startCoords = {
-        latitude: location.latitude + 0.005,
-        longitude: location.longitude + 0.004,
-      };
-      const stopSim = startSimulatedTracking(startCoords);
-      return () => stopSim();
+    if (!isWorker || !user?.uid) return;
+
+    let cleanupWatcher: (() => void) | null = null;
+    startWatchingLocation((coords) => {
+      setWorkerLocation(coords);
+      syncWorkerLocationThrottled(user.uid, coords, activeRequest?.requestId);
+    }, 15).then((cleaner) => {
+      cleanupWatcher = cleaner;
+    });
+
+    return () => {
+      if (cleanupWatcher) cleanupWatcher();
+    };
+  }, [isWorker, user?.uid, activeRequest?.requestId]);
+
+  // 4. Client GPS: Listen to live worker coordinates from active request
+  useEffect(() => {
+    if (!isWorker && activeRequest) {
+      const anyReq = activeRequest as any;
+      if (anyReq.workerLocation?.lat && anyReq.workerLocation?.lng) {
+        setWorkerLocation({
+          latitude: anyReq.workerLocation.lat,
+          longitude: anyReq.workerLocation.lng,
+        });
+      } else if (activeRequest.status === 'accepted' && location) {
+        // Fallback simulated tracking for local testing
+        const startCoords = {
+          latitude: location.latitude + 0.005,
+          longitude: location.longitude + 0.004,
+        };
+        const stopSim = startSimulatedTracking(startCoords);
+        return () => stopSim();
+      }
     }
-  }, [activeRequest?.status, location]);
+  }, [isWorker, (activeRequest as any)?.workerLocation, activeRequest?.status, location]);
 
-  const [paying, setPaying] = useState(false);
+  // 5. Worker Status Progression Handlers
+  const handleWorkerProgress = async (nextStatus: 'in_progress' | 'completed') => {
+    if (!activeRequest) return;
+    setUpdatingStatus(true);
+    try {
+      await firestoreService.updateRequestStatus(activeRequest.requestId, nextStatus);
+      if (nextStatus === 'completed') {
+        router.replace({
+          pathname: '/rating',
+          params: {
+            requestId: activeRequest.requestId,
+            targetUserId: activeRequest.clientId,
+            targetName: 'Client',
+            role: 'worker',
+          },
+        });
+      }
+    } catch (e: any) {
+      Alert.alert('Status Error', e?.message || 'Could not update status.');
+    } finally {
+      setUpdatingStatus(false);
+    }
+  };
 
+  // 6. Client Payment & Completion Handler
   const handlePayAndComplete = () => {
     if (!activeRequest) return;
     const amount = activeRequest.estimatedCost || 450;
@@ -122,6 +196,8 @@ export default function JobTrackingScreen() {
     );
   };
 
+  const clientAddress = activeRequest?.clientLocation?.address || 'Indiranagar 100ft Rd, Bengaluru';
+
   return (
     <View style={styles.container}>
       {/* Top bar */}
@@ -131,31 +207,29 @@ export default function JobTrackingScreen() {
             <ChevronLeft size={24} color={Colors.textPrimary} strokeWidth={2} />
           </Pressable>
           <View style={styles.headerCenter}>
-            <Text style={styles.jobStatusLabel}>JOB STATUS</Text>
+            <Text style={styles.jobStatusLabel}>
+              {isWorker ? 'ACTIVE WORKER NAVIGATION' : 'JOB TRACKING STATUS'}
+            </Text>
           </View>
           <Pressable onPress={() => router.push('/help-support')}>
             <HelpCircle size={22} color={Colors.textMuted} strokeWidth={2} />
           </Pressable>
         </View>
 
-        {/* ETA Banner */}
-        <Pressable onPress={handlePayAndComplete} style={[styles.etaBanner, paying && styles.btnDisabled]}>
-          {paying ? (
-            <ActivityIndicator size="small" color="#fff" />
-          ) : (
-            <Clock size={14} color={Colors.textWhite} strokeWidth={2} />
-          )}
+        {/* Status / ETA Banner */}
+        <View style={styles.etaBanner}>
+          <Clock size={14} color={Colors.textWhite} strokeWidth={2} />
           <Text style={styles.etaText}>
-            {paying
-              ? 'Processing Payment…'
-              : activeRequest?.status === 'accepted' 
-              ? `Arriving in ${estimatedArrivalMins} mins · Tap to Pay & Complete`
-              : 'Tap to Complete & Pay'}
+            {activeRequest?.status === 'in_progress'
+              ? 'Job In Progress · Service Active'
+              : isWorker
+              ? 'En Route to Client Location'
+              : `Arriving in ${estimatedArrivalMins} mins · Professional Assigned`}
           </Text>
-        </Pressable>
+        </View>
       </SafeAreaView>
 
-      {/* Real-time Map with Polyline Route */}
+      {/* Real-time Map with Route */}
       <View style={styles.mapArea}>
         <CustomMapView
           origin={userLocation || undefined}
@@ -165,79 +239,163 @@ export default function JobTrackingScreen() {
         />
       </View>
 
-      {/* Worker Card */}
+      {/* Dynamic Bottom Card */}
       <View style={styles.bottomSection}>
         <Card variant="elevated" padding="xl">
-          <View style={styles.workerRow}>
-            <Avatar name={providerName} size="lg" />
-            <View style={styles.workerInfo}>
-              <Text style={styles.workerName}>{providerName}</Text>
-              <View style={styles.workerMeta}>
-                <Badge type="verified" label="Certified Electrician" />
+          {isWorker ? (
+            // Worker View: Client details & status actions
+            <>
+              <View style={styles.workerRow}>
+                <Avatar name="Client" size="lg" />
+                <View style={styles.workerInfo}>
+                  <Text style={styles.workerName}>Client: {activeRequest?.description || 'Service Client'}</Text>
+                  <View style={styles.workerMeta}>
+                    <Badge type="verified" label={activeRequest?.category || 'Service'} />
+                  </View>
+                  <View style={styles.addressRow}>
+                    <MapPin size={14} color={Colors.textMuted} />
+                    <Text style={styles.addressText} numberOfLines={1}>{clientAddress}</Text>
+                  </View>
+                </View>
               </View>
-              <Text style={styles.vehicleInfo}>White E-Scooter</Text>
-              <View style={styles.ratingRow}>
-                <Text style={styles.ratingText}>★ {providerRating}</Text>
-                <Text style={styles.jobsCount}>(148 jobs)</Text>
-              </View>
-            </View>
-          </View>
 
-          {activeRequest?.problemImageUrl && (
-            <View style={styles.problemPreviewRow}>
-              <Text style={styles.problemPreviewLabel}>Attached Issue Photo:</Text>
-              <Image source={{ uri: activeRequest.problemImageUrl }} style={styles.problemPreviewThumb} />
-            </View>
+              {activeRequest?.problemImageUrl && (
+                <View style={styles.problemPreviewRow}>
+                  <Text style={styles.problemPreviewLabel}>Attached Issue Photo:</Text>
+                  <Image source={{ uri: activeRequest.problemImageUrl }} style={styles.problemPreviewThumb} />
+                </View>
+              )}
+
+              {/* Action Buttons */}
+              <View style={styles.actionRow}>
+                <Pressable
+                  style={styles.actionBtn}
+                  onPress={() => Linking.openURL('tel:+919876543210').catch(() => Alert.alert('Call', 'Unable to initiate call.'))}
+                >
+                  <Phone size={18} color={Colors.primary} strokeWidth={2} />
+                  <Text style={styles.actionText}>Call Client</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.actionBtn}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/chat/[id]',
+                      params: {
+                        id: activeRequest?.requestId || 'mock-request-id',
+                        name: 'Client',
+                        providerId: user?.uid || 'mock-worker-uid',
+                      },
+                    })
+                  }
+                >
+                  <MessageCircle size={18} color={Colors.primary} strokeWidth={2} />
+                  <Text style={styles.actionText}>Chat</Text>
+                </Pressable>
+              </View>
+
+              {/* Status Update Button */}
+              {activeRequest?.status === 'accepted' ? (
+                <Pressable
+                  style={[styles.primaryActionBtn, updatingStatus && styles.btnDisabled]}
+                  disabled={updatingStatus}
+                  onPress={() => handleWorkerProgress('in_progress')}
+                >
+                  {updatingStatus ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <CheckCircle size={18} color="#fff" strokeWidth={2} />
+                  )}
+                  <Text style={styles.primaryActionText}>I Have Arrived (Start Service)</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  style={[styles.primaryActionBtn, styles.completeBtn, updatingStatus && styles.btnDisabled]}
+                  disabled={updatingStatus}
+                  onPress={() => handleWorkerProgress('completed')}
+                >
+                  {updatingStatus ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <CheckCircle size={18} color="#fff" strokeWidth={2} />
+                  )}
+                  <Text style={styles.primaryActionText}>Mark Service Completed</Text>
+                </Pressable>
+              )}
+            </>
+          ) : (
+            // Client View: Worker details & payment action
+            <>
+              <View style={styles.workerRow}>
+                <Avatar name={providerName} size="lg" />
+                <View style={styles.workerInfo}>
+                  <Text style={styles.workerName}>{providerName}</Text>
+                  <View style={styles.workerMeta}>
+                    <Badge type="verified" label="Certified Pro" />
+                  </View>
+                  <Text style={styles.vehicleInfo}>White E-Scooter</Text>
+                  <View style={styles.ratingRow}>
+                    <Text style={styles.ratingText}>★ {providerRating}</Text>
+                    <Text style={styles.jobsCount}>(148 jobs)</Text>
+                  </View>
+                </View>
+              </View>
+
+              {activeRequest?.problemImageUrl && (
+                <View style={styles.problemPreviewRow}>
+                  <Text style={styles.problemPreviewLabel}>Attached Issue Photo:</Text>
+                  <Image source={{ uri: activeRequest.problemImageUrl }} style={styles.problemPreviewThumb} />
+                </View>
+              )}
+
+              {/* Action buttons */}
+              <View style={styles.actionRow}>
+                <Pressable
+                  style={styles.actionBtn}
+                  onPress={() => Linking.openURL('tel:+919876543210').catch(() => Alert.alert('Call', 'Unable to initiate call.'))}
+                >
+                  <Phone size={18} color={Colors.primary} strokeWidth={2} />
+                  <Text style={styles.actionText}>Call Pro</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.actionBtn}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/chat/[id]',
+                      params: {
+                        id: activeRequest?.requestId || 'mock-request-id',
+                        name: providerName,
+                        providerId: activeRequest?.acceptedProviderId || 'mock-worker-uid',
+                      },
+                    })
+                  }
+                >
+                  <MessageCircle size={18} color={Colors.primary} strokeWidth={2} />
+                  <Text style={styles.actionText}>Chat</Text>
+                </Pressable>
+              </View>
+
+              {/* Pay & Complete Action Button */}
+              <Pressable
+                style={[styles.primaryActionBtn, paying && styles.btnDisabled]}
+                disabled={paying}
+                onPress={handlePayAndComplete}
+              >
+                {paying ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <CreditCard size={18} color="#fff" strokeWidth={2} />
+                )}
+                <Text style={styles.primaryActionText}>
+                  {paying ? 'Processing Payment…' : `Pay & Complete (${formatCurrency(activeRequest?.estimatedCost || 450)})`}
+                </Text>
+              </Pressable>
+
+              <View style={styles.translationRow}>
+                <Languages size={16} color={Colors.primary} strokeWidth={2} />
+                <Text style={styles.translationText}>AI LIVE TRANSLATION ACTIVE</Text>
+              </View>
+            </>
           )}
-
-          {/* Action buttons */}
-          <View style={styles.actionRow}>
-            <Pressable
-              style={styles.actionBtn}
-              onPress={() => Linking.openURL('tel:+919876543210').catch(() => Alert.alert('Call', 'Unable to initiate call.'))}
-            >
-              <Phone size={18} color={Colors.primary} strokeWidth={2} />
-              <Text style={styles.actionText}>Call</Text>
-            </Pressable>
-            <Pressable
-              style={styles.actionBtn}
-              onPress={() =>
-                router.push({
-                  pathname: '/chat/[id]',
-                  params: {
-                    id: activeRequest?.requestId || 'mock-request-id',
-                    name: providerName,
-                    providerId: activeRequest?.acceptedProviderId || 'mock-worker-uid',
-                  },
-                })
-              }
-            >
-              <MessageCircle size={18} color={Colors.primary} strokeWidth={2} />
-              <Text style={styles.actionText}>Message</Text>
-            </Pressable>
-          </View>
-
-          {/* Pay & Complete Action Button */}
-          <Pressable
-            style={[styles.payCompleteBtn, paying && styles.btnDisabled]}
-            disabled={paying}
-            onPress={handlePayAndComplete}
-          >
-            {paying ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <CreditCard size={18} color="#fff" strokeWidth={2} />
-            )}
-            <Text style={styles.payCompleteText}>
-              {paying ? 'Processing Payment…' : `Pay & Complete (${formatCurrency(activeRequest?.estimatedCost || 450)})`}
-            </Text>
-          </Pressable>
-
-          {/* AI Translation */}
-          <View style={styles.translationRow}>
-            <Languages size={16} color={Colors.primary} strokeWidth={2} />
-            <Text style={styles.translationText}>AI LIVE TRANSLATION ACTIVE</Text>
-          </View>
         </Card>
       </View>
     </View>
@@ -281,6 +439,8 @@ const styles = StyleSheet.create({
   workerName: { ...Typography.title3, color: Colors.textPrimary },
   workerMeta: { flexDirection: 'row' },
   vehicleInfo: { ...Typography.caption, color: Colors.textMuted },
+  addressRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },
+  addressText: { ...Typography.caption, color: Colors.textSecondary, flex: 1 },
   ratingRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   ratingText: { ...Typography.caption, color: Colors.star, fontWeight: '700' },
   jobsCount: { ...Typography.caption, color: Colors.textMuted },
@@ -289,7 +449,7 @@ const styles = StyleSheet.create({
   actionText: { ...Typography.body2SemiBold, color: Colors.primary },
   translationRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 12, backgroundColor: Colors.primaryBg10, borderRadius: Radii.button },
   translationText: { ...Typography.overline, color: Colors.primary, letterSpacing: 1 },
-  payCompleteBtn: {
+  primaryActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -300,7 +460,10 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.md,
     ...Shadows.button,
   },
-  payCompleteText: {
+  completeBtn: {
+    backgroundColor: Colors.success,
+  },
+  primaryActionText: {
     ...Typography.body2SemiBold,
     color: Colors.textWhite,
     fontWeight: '700',

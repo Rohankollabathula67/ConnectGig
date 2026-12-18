@@ -13,6 +13,8 @@ import { router } from 'expo-router';
 import { Colors } from '../constants/colors';
 import { Typography } from '../constants/typography';
 import { useAuthStore } from '../store/authStore';
+import { useRequestStore } from '../store/requestStore';
+import { firestoreService } from '../services/firestore';
 
 export default function SplashEntry() {
   const pulse1 = useRef(new Animated.Value(0.4)).current;
@@ -62,15 +64,43 @@ export default function SplashEntry() {
     let animationDone = false;
     let storeReady = false;
 
-    function attemptNavigate() {
+    async function attemptNavigate() {
       if (!animationDone || !storeReady) return;
 
       const { isAuthenticated, user } = useAuthStore.getState();
       if (isAuthenticated && user) {
         if (user.isNewUser) {
           router.replace('/(auth)/register');
-        } else if (user.role === 'provider') {
-          router.replace('/(worker)/dashboard');
+          return;
+        }
+
+        // Active Job State Recovery (§ Cold App Restart Recovery)
+        try {
+          const role = user.role === 'provider' ? 'worker' : 'client';
+          const activeJob = await firestoreService.getActiveRequest(user.uid, role);
+
+          if (activeJob) {
+            useRequestStore.setState({ activeRequest: activeJob });
+
+            if (activeJob.status === 'searching') {
+              router.replace('/searching');
+              return;
+            } else if (activeJob.status === 'accepted' || activeJob.status === 'in_progress') {
+              router.replace('/job-tracking');
+              return;
+            }
+          }
+        } catch (recoverErr) {
+          console.warn('[SplashEntry] Could not recover active job state:', recoverErr);
+        }
+
+        // Standard role-based destination with unverified provider routing
+        if (user.role === 'provider') {
+          if (user.verificationStatus && user.verificationStatus !== 'verified') {
+            router.replace('/verification-status');
+          } else {
+            router.replace('/(worker)/dashboard');
+          }
         } else {
           router.replace('/(client)/home');
         }

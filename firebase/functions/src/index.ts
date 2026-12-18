@@ -27,7 +27,8 @@ export {
 // Export Payments functions
 export {
   createPaymentOrder,
-  verifyPaymentSignature
+  verifyPaymentSignature,
+  handleRazorpayWebhook
 } from './payments';
 
 // Export Users & Seeder HTTP API

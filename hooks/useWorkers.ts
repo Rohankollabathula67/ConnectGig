@@ -8,8 +8,9 @@
  */
 
 import { useEffect, useState } from 'react';
-import { collection, query, where, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, orderBy, limit, onSnapshot, startAt, endAt } from 'firebase/firestore';
 import { db, IS_FIREBASE_ENABLED } from '../services/firebase';
+import { geohashQueryBounds, calculateDistance } from '../utils/distance';
 import type { Provider } from '../types/provider';
 
 export interface WorkerCardData {
@@ -106,7 +107,6 @@ function providerToCardData(
   provider: any,
   userLocation?: { lat: number; lng: number } | { latitude: number; longitude: number }
 ): WorkerCardData {
-  // Rough distance calc (Haversine approximation in km)
   let distance = '—';
   const uLat = userLocation ? ('lat' in userLocation ? userLocation.lat : userLocation.latitude) : undefined;
   const uLng = userLocation ? ('lng' in userLocation ? userLocation.lng : userLocation.longitude) : undefined;
@@ -115,15 +115,7 @@ function providerToCardData(
     const pLat = provider.currentLocation.lat ?? provider.currentLocation.latitude;
     const pLng = provider.currentLocation.lng ?? provider.currentLocation.longitude;
     if (pLat !== undefined && pLng !== undefined) {
-      const R = 6371;
-      const dLat = ((pLat - uLat) * Math.PI) / 180;
-      const dLon = ((pLng - uLng) * Math.PI) / 180;
-      const a =
-        Math.sin(dLat / 2) ** 2 +
-        Math.cos((uLat * Math.PI) / 180) *
-          Math.cos((pLat * Math.PI) / 180) *
-          Math.sin(dLon / 2) ** 2;
-      const km = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      const km = calculateDistance(uLat, uLng, pLat, pLng);
       distance = km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`;
     }
   }
@@ -179,52 +171,79 @@ export function useWorkers(options: UseWorkersOptions = {}) {
       return;
     }
 
-    // ── Live Firestore Query ───────────────────────────────────────────────
+    // ── Live Firestore Query with Geohash Bounding ──────────────────────────
     setLoading(true);
     try {
-      // Query providers collection directly without requiring composite indexes
-      const q = query(collection(db, 'providers'), limit(50));
+      const unsubscribers: (() => void)[] = [];
+      const providersMap = new Map<string, WorkerCardData>();
 
-      const unsubscribe = onSnapshot(
-        q,
-        (snapshot) => {
-          if (snapshot.empty) {
-            console.log('[useWorkers] Firestore providers collection is currently empty. Showing fallback.');
-            setWorkers(MOCK_WORKERS.slice(0, maxResults));
-            setLoading(false);
-            return;
-          }
+      const processDocs = () => {
+        let docs = Array.from(providersMap.values());
 
-          let docs = snapshot.docs.map((d) =>
-            providerToCardData({ ...d.data(), uid: d.id }, userLocation)
+        if (category) {
+          docs = docs.filter((w) =>
+            w.categories.some((c) => c.toLowerCase().includes(category.toLowerCase())) ||
+            w.subtitle.toLowerCase().includes(category.toLowerCase())
+          );
+        }
+
+        if (onlineOnly) {
+          docs = docs.filter((w) => w.isOnline);
+        }
+
+        // Sort by rating descending
+        docs.sort((a, b) => b.rating - a.rating);
+
+        setWorkers(docs.slice(0, maxResults));
+        setLoading(false);
+      };
+
+      if (uLat !== undefined && uLng !== undefined) {
+        // Geohash bounded query within 15km
+        const bounds = geohashQueryBounds([uLat, uLng], 15000);
+        for (const [start, end] of bounds) {
+          const q = query(
+            collection(db, 'providers'),
+            orderBy('currentLocation.geohash'),
+            startAt(start),
+            endAt(end)
           );
 
-          if (category) {
-            docs = docs.filter((w) =>
-              w.categories.some((c) => c.toLowerCase().includes(category.toLowerCase())) ||
-              w.subtitle.toLowerCase().includes(category.toLowerCase())
-            );
-          }
-
-          if (onlineOnly) {
-            docs = docs.filter((w) => w.isOnline);
-          }
-
-          // Sort in memory by rating descending
-          docs.sort((a, b) => b.rating - a.rating);
-
-          setWorkers(docs.slice(0, maxResults));
-          setLoading(false);
-        },
-        (err) => {
-          console.error('[useWorkers] Firestore error:', err);
-          setError(err.message);
-          setWorkers(MOCK_WORKERS.slice(0, maxResults));
-          setLoading(false);
+          const unsub = onSnapshot(q, (snapshot) => {
+            snapshot.docs.forEach((d) => {
+              providersMap.set(d.id, providerToCardData({ ...d.data(), uid: d.id }, userLocation));
+            });
+            processDocs();
+          }, (err) => {
+            console.error('[useWorkers] Geohash query error:', err);
+            setError(err.message);
+          });
+          unsubscribers.push(unsub);
         }
-      );
+      } else {
+        // Fallback without geohash if user location is not yet resolved
+        const q = query(collection(db, 'providers'), limit(30));
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            snapshot.docs.forEach((d) => {
+              providersMap.set(d.id, providerToCardData({ ...d.data(), uid: d.id }, userLocation));
+            });
+            processDocs();
+          },
+          (err) => {
+            console.error('[useWorkers] Fallback Firestore error:', err);
+            setError(err.message);
+            setWorkers(MOCK_WORKERS.slice(0, maxResults));
+            setLoading(false);
+          }
+        );
+        unsubscribers.push(unsub);
+      }
 
-      return () => unsubscribe();
+      return () => {
+        unsubscribers.forEach((u) => u());
+      };
     } catch (err: any) {
       console.error('[useWorkers] Query setup error:', err);
       setError(err.message);

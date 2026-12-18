@@ -43,6 +43,8 @@ serviceAccountKey.json
 
 # typescript
 *.tsbuildinfo
+firebase/functions/lib/
+functions/lib/
 
 app-example
 

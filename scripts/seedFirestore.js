@@ -21,7 +21,7 @@ let adminModule = null;
 
 if (fs.existsSync(serviceAccountPath)) {
   try {
-    adminModule = require('../firebase/functions/node_modules/firebase-admin');
+    adminModule = require('firebase-admin');
     const serviceAccount = require(serviceAccountPath);
     if (adminModule.apps.length === 0) {
       adminModule.initializeApp({

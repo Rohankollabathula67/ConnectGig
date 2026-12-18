@@ -24,6 +24,7 @@ export interface AuthSession {
   displayName: string;
   isNewUser?: boolean;
   profilePhotoUrl?: string;
+  verificationStatus?: 'pending' | 'verified' | 'rejected';
 }
 
 export interface UserDocument {

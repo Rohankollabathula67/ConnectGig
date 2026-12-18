@@ -1,12 +1,15 @@
 // ConnectGig — Firestore Security Rules
-// Version: 1.0  |  Last updated: 2025
+// Version: 2.0  |  Hardened Security & State Transition Integrity
 //
-// Philosophy:
+// Rules Philosophy:
 //  - Deny all by default
-//  - Authenticated users can only read/write their own data
-//  - Provider profiles are publicly readable (for matching) but writable only by owner
-//  - Jobs can be read by the assigned parties; created by clients; updated by providers and clients
-//  - Admin writes (e.g., verificationStatus) are locked to backend Cloud Functions (no direct client write)
+//  - User profiles cannot have their roles mutated post-creation
+//  - Providers cannot tamper with ratings, earnings, job counts, or verificationStatus
+//  - serviceRequests enforce strict state-machine validation:
+//      * Clients cannot spoof worker acceptance or payment completion
+//      * Workers cannot spoof payment completion or tamper with client financial fields
+//      * Acceptance must occur atomically through Cloud Functions (or strict non-spoofable criteria)
+//  - Ledger, payments, and ratings aggregation can only be written by backend/Admin SDK
 
 rules_version = '2';
 service cloud.firestore {
@@ -21,67 +24,129 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function isClient() {
-      return isSignedIn()
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'client';
+      return isSignedIn() && getUserData().role == 'client';
     }
 
     function isProvider() {
-      return isSignedIn()
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'provider';
+      return isSignedIn() && getUserData().role == 'provider';
     }
 
     // ── Users Collection ──────────────────────────────────────────────────────
     // users/{uid}
     match /users/{uid} {
-      // Only the user themselves can read/write their own document
-      allow read, write: if isOwner(uid);
+      allow read: if isSignedIn();
+      allow create: if isOwner(uid)
+        && request.resource.data.role in ['client', 'provider'];
+      allow update: if isOwner(uid)
+        // User cannot tamper with their own role
+        && (!('role' in request.resource.data) || request.resource.data.role == resource.data.role);
+      allow delete: if false;
     }
 
     // ── Providers Collection ──────────────────────────────────────────────────
     // providers/{uid}
     match /providers/{uid} {
-      // Any authenticated user can READ provider profiles (needed for matching, search)
       allow read: if isSignedIn();
-      // Only the provider themselves can WRITE their own profile
-      allow write: if isOwner(uid)
-        // Admin-controlled fields cannot be set by the client
-        && !('verificationStatus' in request.resource.data && request.resource.data.verificationStatus != resource.data.verificationStatus);
+      // On creation, protected stats must not be forged
+      allow create: if isOwner(uid)
+        && (!('verificationStatus' in request.resource.data) || request.resource.data.verificationStatus == 'pending')
+        && (!('totalEarnings' in request.resource.data) || request.resource.data.totalEarnings == 0)
+        && (!('avgRating' in request.resource.data) || request.resource.data.avgRating == 5.0)
+        && (!('totalRatingsCount' in request.resource.data) || request.resource.data.totalRatingsCount == 0)
+        && (!('totalJobsCompleted' in request.resource.data) || request.resource.data.totalJobsCompleted == 0);
+
+      // On update, provider cannot mutate earnings, ratings, verification, or completed jobs count
+      allow update: if isOwner(uid)
+        && (!('verificationStatus' in request.resource.data) || request.resource.data.verificationStatus == resource.data.verificationStatus)
+        && (!('totalEarnings' in request.resource.data) || request.resource.data.totalEarnings == resource.data.totalEarnings)
+        && (!('avgRating' in request.resource.data) || request.resource.data.avgRating == resource.data.avgRating)
+        && (!('rating' in request.resource.data) || request.resource.data.rating == resource.data.rating)
+        && (!('totalRatingsCount' in request.resource.data) || request.resource.data.totalRatingsCount == resource.data.totalRatingsCount)
+        && (!('totalJobsCompleted' in request.resource.data) || request.resource.data.totalJobsCompleted == resource.data.totalJobsCompleted);
+
+      allow delete: if false;
+
+      // Subcollection: Ledger (Read-only for provider, written only by Cloud Functions)
+      match /ledger/{txId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+
+      // Subcollection: Daily Analytics
+      match /dailyAnalytics/{date} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
     }
 
-    // ── Jobs Collection ───────────────────────────────────────────────────────
-    // jobs/{jobId}
+    // ── Service Requests Collection ───────────────────────────────────────────
+    // serviceRequests/{requestId}
+    match /serviceRequests/{requestId} {
+      // Read allowed if user is the client, the assigned provider, or an online provider browsing searching requests
+      allow read: if isSignedIn()
+        && (resource.data.clientId == request.auth.uid
+            || resource.data.acceptedProviderId == request.auth.uid
+            || (resource.data.status == 'searching' && isProvider()));
+
+      // Clients can CREATE a request with initial status 'searching'
+      allow create: if isClient()
+        && request.resource.data.clientId == request.auth.uid
+        && request.resource.data.status == 'searching'
+        && (!('acceptedProviderId' in request.resource.data) || request.resource.data.acceptedProviderId == null)
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus != 'paid');
+
+      // Controlled State Transitions:
+      // 1. Client can cancel during 'searching' or 'accepted'
+      // 2. Client can update search description while 'searching'
+      // 3. Assigned provider can transition 'accepted' -> 'in_progress'
+      // 4. Assigned provider can transition 'in_progress' -> 'completed', but CANNOT spoof paymentStatus or paymentTransactionId
+      // 5. Worker assignment ('searching' -> 'accepted') must be done via atomic Cloud Function (admin SDK), NOT arbitrary client update
+      allow update: if isSignedIn() && (
+        // Client updates
+        (
+          resource.data.clientId == request.auth.uid
+          && request.resource.data.clientId == resource.data.clientId
+          && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus == resource.data.paymentStatus)
+          && (
+            // Client cancels
+            (request.resource.data.status == 'cancelled' && resource.data.status in ['searching', 'accepted'])
+            ||
+            // Client modifies details during searching
+            (resource.data.status == 'searching' && request.resource.data.status == 'searching' && request.resource.data.acceptedProviderId == null)
+          )
+        )
+        ||
+        // Provider updates
+        (
+          resource.data.acceptedProviderId == request.auth.uid
+          && request.resource.data.clientId == resource.data.clientId
+          && request.resource.data.acceptedProviderId == resource.data.acceptedProviderId
+          && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus == resource.data.paymentStatus)
+          && (!('paymentTransactionId' in request.resource.data) || request.resource.data.paymentTransactionId == resource.data.paymentTransactionId)
+          && (
+            // Move to in_progress
+            (resource.data.status == 'accepted' && request.resource.data.status == 'in_progress')
+            ||
+            // Move to completed
+            (resource.data.status == 'in_progress' && request.resource.data.status == 'completed')
+          )
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // Backwards compatibility alias for jobs / jobRequests
     match /jobs/{jobId} {
-      // Clients can CREATE a job
-      allow create: if isClient()
-        && request.resource.data.clientId == request.auth.uid;
-
-      // Both client and assigned provider can READ a job
-      allow read: if isSignedIn()
-        && (resource.data.clientId == request.auth.uid
-            || resource.data.providerId == request.auth.uid);
-
-      // Provider can UPDATE status fields; client can cancel
-      allow update: if isSignedIn()
-        && (resource.data.clientId == request.auth.uid
-            || resource.data.providerId == request.auth.uid);
-
-      // No direct deletes
-      allow delete: if false;
+      allow read, write: if false;
     }
-
-    // ── Job Requests ──────────────────────────────────────────────────────────
-    // jobRequests/{requestId}
-    match /jobRequests/{requestId} {
-      allow create: if isClient()
-        && request.resource.data.clientId == request.auth.uid;
-      allow read: if isSignedIn()
-        && (resource.data.clientId == request.auth.uid
-            || resource.data.providerId == request.auth.uid);
-      allow update: if isSignedIn()
-        && (resource.data.clientId == request.auth.uid
-            || resource.data.providerId == request.auth.uid);
-      allow delete: if false;
+    match /jobRequests/{jobRequestId} {
+      allow read, write: if false;
     }
 
     // ── Conversations & Messages ──────────────────────────────────────────────
@@ -113,17 +178,28 @@ service cloud.firestore {
     // ── Ratings Collection ────────────────────────────────────────────────────
     // ratings/{ratingId}
     match /ratings/{ratingId} {
-      // Clients can submit ratings; both parties can read
-      allow create: if isClient()
-        && request.resource.data.fromUid == request.auth.uid;
-      allow read: if isSignedIn()
-        && (resource.data.fromUid == request.auth.uid
-            || resource.data.toUid == request.auth.uid);
+      // Both parties can submit ratings; neither party can edit once submitted
+      allow create: if isSignedIn()
+        && (request.resource.data.clientId == request.auth.uid
+            || request.resource.data.fromUid == request.auth.uid
+            || request.resource.data.fromUserId == request.auth.uid)
+        && request.resource.data.score >= 1
+        && request.resource.data.score <= 5;
+
+      allow read: if isSignedIn();
       allow update, delete: if false;
     }
 
     // ── Notifications Collection ──────────────────────────────────────────────
-    // notifications/{uid}/items/{notifId}
+    // Flat notifications collection queried by userId: notifications/{notifId}
+    match /notifications/{notifId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Nested notifications collection: notifications/{uid}/items/{notifId}
     match /notifications/{uid}/items/{notifId} {
       allow read, write: if isOwner(uid);
     }
@@ -131,17 +207,18 @@ service cloud.firestore {
     // ── Payments Collection ───────────────────────────────────────────────────
     // payments/{paymentId}
     match /payments/{paymentId} {
-      // Only backend should write payment records; clients can read their own
+      // Clients and assigned providers can read their own receipts
       allow read: if isSignedIn()
         && (resource.data.clientId == request.auth.uid
+            || resource.data.workerId == request.auth.uid
             || resource.data.providerId == request.auth.uid);
-      allow write: if false; // backend/Cloud Function only
+      // Strictly backend Cloud Functions (Admin SDK) only
+      allow write: if false;
     }
 
     // ── Deny everything else ──────────────────────────────────────────────────
     match /{document=**} {
       allow read, write: if false;
     }
-
   }
 }

@@ -42,7 +42,7 @@ import { formatCurrency } from '../../utils/currency';
 import { useAuthStore } from '../../store/authStore';
 import { db, IS_FIREBASE_ENABLED } from '../../services/firebase';
 import { analyticsService } from '../../services/analytics';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot, collection, query, orderBy, limit } from 'firebase/firestore';
 
 interface CompletedJobItem {
   id: string;
@@ -83,20 +83,50 @@ export default function EarningsScreen() {
   const [ifscCode, setIfscCode] = useState('HDFC0001234');
   const [processingPayout, setProcessingPayout] = useState(false);
 
-  // Listen to live provider earnings in Firestore
+  // Listen to live provider earnings & ledger transactions in Firestore
   useEffect(() => {
     if (!IS_FIREBASE_ENABLED) return;
 
-    const unsub = onSnapshot(doc(db, 'providers', workerId), (snap) => {
+    // 1. Provider document balance
+    const unsubProvider = onSnapshot(doc(db, 'providers', workerId), (snap) => {
       if (snap.exists()) {
         const data = snap.data();
         if (data.totalEarnings !== undefined) {
           setBalance(data.totalEarnings);
+        } else if (data.walletBalance !== undefined) {
+          setBalance(data.walletBalance);
         }
       }
     });
 
-    return () => unsub();
+    // 2. Provider ledger subcollection
+    const ledgerQuery = query(
+      collection(db, 'providers', workerId, 'ledger'),
+      orderBy('createdAt', 'desc'),
+      limit(20)
+    );
+
+    const unsubLedger = onSnapshot(ledgerQuery, (snapshot) => {
+      if (!snapshot.empty) {
+        const items: CompletedJobItem[] = snapshot.docs.map((d) => {
+          const lData = d.data();
+          return {
+            id: d.id,
+            title: lData.title || `${lData.category || 'Service'} Job`,
+            date: lData.date || 'Recently',
+            amount: Number(lData.amount) || 0,
+            icon: '⚡',
+            status: lData.status === 'paid' ? 'paid' : 'pending',
+          };
+        });
+        setCompletedJobs(items);
+      }
+    });
+
+    return () => {
+      unsubProvider();
+      unsubLedger();
+    };
   }, [workerId]);
 
   const handleRangePicker = () => {

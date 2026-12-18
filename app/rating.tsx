@@ -37,11 +37,17 @@ export default function RatingScreen() {
     setSubmitting(true);
     try {
       if (IS_FIREBASE_ENABLED) {
+        const isWorkerReviewing = role === 'worker';
         await addDoc(collection(db, 'ratings'), {
           requestId: requestId || null,
-          providerId: targetUserId || 'mock-worker-uid',
-          clientId: user?.uid || 'mock-client-uid',
+          providerId: isWorkerReviewing ? user?.uid : (targetUserId || 'mock-worker-uid'),
+          clientId: isWorkerReviewing ? (targetUserId || 'mock-client-uid') : (user?.uid || 'mock-client-uid'),
+          fromUid: user?.uid || null,
+          toUid: targetUserId || null,
+          fromUserId: user?.uid || null,
+          toUserId: targetUserId || null,
           score: rating,
+          rating,
           comment: comment.trim(),
           role: role || 'client',
           createdAt: serverTimestamp(),

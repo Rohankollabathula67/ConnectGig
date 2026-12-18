@@ -4,7 +4,8 @@
  * Runs in Real Firebase mode or Simulated Local Mode.
  */
 
-import { db, IS_FIREBASE_ENABLED } from './firebase';
+import { db, IS_FIREBASE_ENABLED, functions } from './firebase';
+import { httpsCallable } from 'firebase/functions';
 import { 
   collection, 
   doc, 
@@ -14,7 +15,9 @@ import {
   onSnapshot,
   query,
   where,
-  addDoc
+  addDoc,
+  getDocs,
+  limit
 } from 'firebase/firestore';
 import type { ServiceRequest } from '../types/serviceRequest';
 import type { AppNotification } from '../types/notification';
@@ -83,6 +86,35 @@ export const firestoreService = {
   },
 
   /**
+   * One-time fetch of active request for cold start state recovery
+   */
+  async getActiveRequest(userId: string, role: 'client' | 'worker'): Promise<ServiceRequest | null> {
+    if (!IS_FIREBASE_ENABLED) {
+      const active = mockRequests.find(
+        (r) => (role === 'client' ? r.clientId === userId : r.acceptedProviderId === userId) && 
+        r.status !== 'completed' && r.status !== 'cancelled' && r.status !== 'expired'
+      );
+      return active || null;
+    }
+
+    const field = role === 'client' ? 'clientId' : 'acceptedProviderId';
+    const validStatuses = role === 'client' 
+      ? ['searching', 'accepted', 'in_progress']
+      : ['accepted', 'in_progress'];
+
+    const q = query(
+      collection(db, 'serviceRequests'),
+      where(field, '==', userId),
+      where('status', 'in', validStatuses),
+      limit(1)
+    );
+
+    const snapshot = await getDocs(q);
+    if (snapshot.empty) return null;
+    return { ...(snapshot.docs[0].data() as ServiceRequest), requestId: snapshot.docs[0].id };
+  },
+
+  /**
    * Create a new service request
    */
   async createRequest(requestData: Omit<ServiceRequest, 'requestId' | 'createdAt'>): Promise<string> {
@@ -140,6 +172,38 @@ export const firestoreService = {
     // Real Firebase Update
     const docRef = doc(db, 'serviceRequests', requestId);
     await updateDoc(docRef, { status, ...extra });
+  },
+
+  /**
+   * Atomic Job Acceptance via Cloud Functions (prevents double bookings/race conditions)
+   */
+  async acceptRequestAtomic(requestId: string, providerId: string): Promise<{ success: boolean; reason?: string }> {
+    if (!IS_FIREBASE_ENABLED) {
+      const idx = mockRequests.findIndex((r) => r.requestId === requestId);
+      if (idx !== -1 && mockRequests[idx].status === 'searching') {
+        mockRequests[idx] = {
+          ...mockRequests[idx],
+          status: 'accepted',
+          acceptedProviderId: providerId,
+          acceptedAt: new Date(),
+        };
+        triggerRequestUpdate(mockRequests[idx]);
+        return { success: true };
+      }
+      return { success: false, reason: 'Job already accepted or cancelled.' };
+    }
+
+    try {
+      const acceptFn = httpsCallable<{ requestId: string; providerId: string }, { success: boolean; reason?: string }>(
+        functions,
+        'acceptRequestAtomic'
+      );
+      const res = await acceptFn({ requestId, providerId });
+      return res.data;
+    } catch (err: any) {
+      console.error('[firestoreService] acceptRequestAtomic error:', err);
+      return { success: false, reason: err?.message || 'Failed to accept job.' };
+    }
   },
 
   /**
