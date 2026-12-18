@@ -1,7 +1,7 @@
 /**
  * ConnectGig — Razorpay Payment Gateway Service (§5.1, §3.5)
  * Handles client billing, invoice generation, and transaction confirmation.
- * Runs in Simulated Test Mode for MVP development.
+ * Uses Razorpay through Cloud Functions when Firebase is enabled; simulated only in offline demo mode.
  */
 
 import { Alert } from 'react-native';
@@ -17,6 +17,25 @@ export interface PaymentDetails {
   clientPhone: string;
 }
 
+interface RazorpayCheckoutResult {
+  orderId: string;
+  paymentId: string;
+  signature: string;
+}
+
+/**
+ * Opens Razorpay Checkout for a backend-created order and resolves with
+ * razorpay_order_id / razorpay_payment_id / razorpay_signature.
+ * Not wired up yet: it needs the Razorpay React Native SDK (react-native-razorpay)
+ * in a development build. Until then real payments are refused instead of faked.
+ */
+async function openRazorpayCheckout(
+  _order: { orderId: string; amountInPaise: number; currency: string; keyId: string },
+  _details: PaymentDetails
+): Promise<RazorpayCheckoutResult> {
+  throw new Error('Online payments are not available in this build yet.');
+}
+
 export const paymentsService = {
   /**
    * Initialize and process a checkout order
@@ -26,45 +45,48 @@ export const paymentsService = {
 
     if (IS_FIREBASE_ENABLED) {
       try {
-        // 1. Create order on backend via Cloud Function
-        const createOrderFn = httpsCallable<{ requestId: string; amount: number }, { orderId: string; amount: number; keyId: string }>(
-          functions,
-          'createPaymentOrder'
-        );
-        const orderResult = await createOrderFn({
+        // 1. Create a real Razorpay order on the backend (amount is taken from the request document)
+        const createOrderFn = httpsCallable<
+          { requestId: string; amount: number },
+          { orderId: string; amount: number; amountInPaise: number; currency: string; keyId: string }
+        >(functions, 'createPaymentOrder');
+        const { data: order } = await createOrderFn({
           requestId: details.requestId,
           amount: details.amount,
         });
 
-        const { orderId } = orderResult.data;
-        const paymentId = `pay_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        // 2. Open Razorpay Checkout to collect the payment.
+        const checkout = await openRazorpayCheckout(order, details);
 
-        // 2. Verify payment signature on backend
+        // 3. Have the backend verify Razorpay's signature and settle the payment.
         const verifyPaymentFn = httpsCallable<
-          { orderId: string; paymentId: string; signature?: string; requestId: string },
+          { orderId: string; paymentId: string; signature: string; requestId: string },
           { success: boolean; message: string }
         >(functions, 'verifyPaymentSignature');
 
         await verifyPaymentFn({
-          orderId,
-          paymentId,
-          signature: 'live_verified',
+          orderId: checkout.orderId,
+          paymentId: checkout.paymentId,
+          signature: checkout.signature,
           requestId: details.requestId,
         });
 
         Alert.alert(
           'Payment Successful',
-          `Thank you! Your payment of ${formatCurrency(details.amount)} has been verified.\nTransaction ID: ${paymentId}`
+          `Thank you! Your payment of ${formatCurrency(order.amount)} has been verified.\nTransaction ID: ${checkout.paymentId}`
         );
 
-        return { success: true, transactionId: paymentId };
+        return { success: true, transactionId: checkout.paymentId };
       } catch (err: any) {
+        // Never report success when the real payment did not go through.
         console.error('[Payments] Backend payment error:', err);
-        // Fall back to simulation alert if network/callable fails
+        const message = err?.message || 'Payment could not be completed.';
+        Alert.alert('Payment Failed', message);
+        return { success: false, error: message };
       }
     }
 
-    // Simulated Fallback Mode for Demo / Offline
+    // Simulated mode for offline demo only (Firebase disabled)
     return new Promise((resolve) => {
       setTimeout(() => {
         const isSuccessful = Math.random() < 0.95;

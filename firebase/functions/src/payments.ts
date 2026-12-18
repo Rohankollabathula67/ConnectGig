@@ -8,6 +8,8 @@ import { onCall, onRequest, HttpsError } from 'firebase-functions/v2/https';
 import * as admin from 'firebase-admin';
 import * as crypto from 'crypto';
 
+const RAZORPAY_ORDERS_URL = 'https://api.razorpay.com/v1/orders';
+
 if (admin.apps.length === 0) {
   admin.initializeApp();
 }
@@ -37,6 +39,9 @@ async function processSuccessfulPayment(params: {
 
     if (!paymentDoc.exists) {
       throw new Error(`Payment record ${orderId} does not exist.`);
+    }
+    if (!requestDoc.exists) {
+      throw new Error(`Service request ${requestId} does not exist.`);
     }
 
     const paymentData = paymentDoc.data();
@@ -116,8 +121,29 @@ async function processSuccessfulPayment(params: {
   });
 }
 
+/** Reads Razorpay credentials. Fails closed: payments are refused when they are missing. */
+function getRazorpayCredentials(): { keyId: string; keySecret: string } {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keyId || !keySecret) {
+    console.error('[Payments] RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not configured.');
+    throw new HttpsError('failed-precondition', 'Payments are not configured on the server.');
+  }
+  return { keyId, keySecret };
+}
+
+/** Constant-time comparison of two hex HMAC digests. */
+function hmacMatches(secret: string, payload: string | Buffer, signature: unknown): boolean {
+  if (typeof signature !== 'string' || signature.length === 0) return false;
+  const expected = Buffer.from(crypto.createHmac('sha256', secret).update(payload).digest('hex'), 'utf8');
+  const received = Buffer.from(signature, 'utf8');
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+}
+
 /**
- * Creates an order receipt document and initiates payment processing
+ * Creates a real Razorpay order for an accepted service request and stores a pending
+ * payment record keyed by the Razorpay order id. The amount comes from the request
+ * document (estimatedCost) whenever it is set, never trusted blindly from the client.
  */
 export const createPaymentOrder = onCall(
   { cors: true },
@@ -128,47 +154,87 @@ export const createPaymentOrder = onCall(
       throw new HttpsError('unauthenticated', 'User must be authenticated to initiate payment.');
     }
 
-    const { requestId, amount } = data;
-    if (!requestId || !amount || amount <= 0) {
-      throw new HttpsError('invalid-argument', 'Missing or invalid requestId/amount.');
+    const requestId = data?.requestId;
+    if (typeof requestId !== 'string' || !requestId) {
+      throw new HttpsError('invalid-argument', 'Missing or invalid requestId.');
     }
 
-    // Verify request exists
+    const { keyId, keySecret } = getRazorpayCredentials();
+
     const requestDoc = await db.collection('serviceRequests').doc(requestId).get();
     if (!requestDoc.exists) {
       throw new HttpsError('not-found', 'Service request not found.');
     }
 
-    const requestData = requestDoc.data();
-    if (requestData?.clientId !== auth.uid) {
+    const requestData = requestDoc.data() || {};
+    if (requestData.clientId !== auth.uid) {
       throw new HttpsError('permission-denied', 'Only the client can pay for this service request.');
     }
+    if (!requestData.acceptedProviderId) {
+      throw new HttpsError('failed-precondition', 'This request has no assigned provider yet.');
+    }
+    if (!['accepted', 'in_progress', 'completed'].includes(requestData.status)) {
+      throw new HttpsError('failed-precondition', `Cannot pay for a request in status "${requestData.status}".`);
+    }
+    if (requestData.paymentStatus === 'paid') {
+      throw new HttpsError('already-exists', 'This request has already been paid.');
+    }
 
-    const orderId = `order_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const storedCost = Number(requestData.estimatedCost);
+    const amount = storedCost > 0 ? storedCost : Number(data?.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 500000) {
+      throw new HttpsError('invalid-argument', 'Invalid payment amount.');
+    }
+    const amountInPaise = Math.round(amount * 100);
 
-    // Store pending payment in payments collection
-    await db.collection('payments').doc(orderId).set({
-      orderId,
+    // Create the order with Razorpay so that its checkout signature can be verified later.
+    const rzpResponse = await fetch(RAZORPAY_ORDERS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+      },
+      body: JSON.stringify({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: requestId.slice(0, 40),
+        notes: { requestId, clientId: auth.uid },
+      }),
+    });
+
+    if (!rzpResponse.ok) {
+      console.error('[Payments] Razorpay order creation failed:', rzpResponse.status, await rzpResponse.text());
+      throw new HttpsError('unavailable', 'Could not create payment order. Please try again.');
+    }
+
+    const order = (await rzpResponse.json()) as { id: string; amount: number; currency: string };
+
+    await db.collection('payments').doc(order.id).set({
+      orderId: order.id,
       requestId,
       clientId: auth.uid,
-      workerId: requestData.acceptedProviderId || null,
+      workerId: requestData.acceptedProviderId,
       amount,
+      amountInPaise,
       currency: 'INR',
       status: 'created',
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
     return {
-      orderId,
+      orderId: order.id,
       amount,
+      amountInPaise,
       currency: 'INR',
-      keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_placeholder',
+      keyId,
     };
   }
 );
 
 /**
- * Verifies payment transaction signature and marks request as paid via callable
+ * Verifies the Razorpay checkout signature (HMAC of "orderId|paymentId") and settles
+ * the payment. Only the client who created the order may call this, and the request id
+ * is always taken from the stored payment record.
  */
 export const verifyPaymentSignature = onCall(
   { cors: true },
@@ -179,53 +245,53 @@ export const verifyPaymentSignature = onCall(
       throw new HttpsError('unauthenticated', 'User must be authenticated.');
     }
 
-    const { orderId, paymentId, signature, requestId } = data;
+    const orderId = data?.orderId;
+    const paymentId = data?.paymentId;
+    const signature = data?.signature;
 
-    if (!orderId || !paymentId || !requestId) {
-      throw new HttpsError('invalid-argument', 'Missing orderId, paymentId, or requestId.');
+    if (typeof orderId !== 'string' || !orderId || typeof paymentId !== 'string' || !paymentId) {
+      throw new HttpsError('invalid-argument', 'Missing orderId or paymentId.');
     }
 
-    const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
+    const { keySecret } = getRazorpayCredentials();
 
-    // Enforce HMAC signature check when secret is configured
-    if (razorpaySecret) {
-      if (!signature) {
-        throw new HttpsError('permission-denied', 'Missing required payment signature.');
-      }
-      const generatedSignature = crypto
-        .createHmac('sha256', razorpaySecret)
-        .update(`${orderId}|${paymentId}`)
-        .digest('hex');
+    if (!hmacMatches(keySecret, `${orderId}|${paymentId}`, signature)) {
+      throw new HttpsError('permission-denied', 'Invalid payment signature.');
+    }
 
-      if (generatedSignature !== signature) {
-        throw new HttpsError('permission-denied', 'Invalid payment signature.');
-      }
+    const paymentDoc = await db.collection('payments').doc(orderId).get();
+    if (!paymentDoc.exists) {
+      throw new HttpsError('not-found', 'Payment order not found.');
+    }
+
+    const paymentData = paymentDoc.data() || {};
+    if (paymentData.clientId !== auth.uid) {
+      throw new HttpsError('permission-denied', 'This payment belongs to another user.');
+    }
+    if (data?.requestId && data.requestId !== paymentData.requestId) {
+      throw new HttpsError('invalid-argument', 'requestId does not match this payment order.');
     }
 
     try {
-      const paymentDoc = await db.collection('payments').doc(orderId).get();
-      const amount = paymentDoc.data()?.amount || 0;
-
-      const result = await processSuccessfulPayment({
+      return await processSuccessfulPayment({
         orderId,
         paymentId,
-        signature: signature || 'client_verified',
-        requestId,
-        amount,
+        signature,
+        requestId: paymentData.requestId,
+        workerId: paymentData.workerId,
+        amount: Number(paymentData.amount) || 0,
       });
-
-      return result;
     } catch (err: any) {
-      console.error('[Payments] Signature verification & ledger update failed:', err);
-      throw new HttpsError('internal', err?.message || 'Payment settlement error.');
+      console.error('[Payments] Payment settlement failed:', err);
+      throw new HttpsError('internal', 'Payment settlement error.');
     }
   }
 );
 
 /**
- * HTTP Webhook: Receives Razorpay asynchronous webhook notifications
- * Validates HMAC webhook signature, prevents duplicate event replay,
- * and updates worker ledger atomically.
+ * HTTP Webhook: Receives Razorpay asynchronous webhook notifications.
+ * Rejects every call unless RAZORPAY_WEBHOOK_SECRET is set and the signature over the
+ * raw body matches; settles only when the captured amount matches the stored order.
  */
 export const handleRazorpayWebhook = onRequest(
   { cors: false },
@@ -236,69 +302,63 @@ export const handleRazorpayWebhook = onRequest(
     }
 
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    const webhookSignature = req.headers['x-razorpay-signature'] as string;
+    if (!webhookSecret) {
+      console.error('[Webhook] RAZORPAY_WEBHOOK_SECRET is not configured; rejecting webhook.');
+      res.status(503).send('Webhook not configured');
+      return;
+    }
 
-    // 1. Verify Webhook Signature
-    if (webhookSecret) {
-      if (!webhookSignature) {
-        console.error('[Webhook] Missing X-Razorpay-Signature header.');
-        res.status(400).send('Missing signature');
-        return;
-      }
-
-      const rawBody = (req as any).rawBody ? (req as any).rawBody.toString('utf8') : JSON.stringify(req.body);
-      const expectedSignature = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(rawBody)
-        .digest('hex');
-
-      if (expectedSignature !== webhookSignature) {
-        console.error('[Webhook] Signature verification failed.');
-        res.status(400).send('Invalid signature');
-        return;
-      }
+    const webhookSignature = req.headers['x-razorpay-signature'];
+    const rawBody: Buffer | undefined = (req as any).rawBody;
+    if (!rawBody || !hmacMatches(webhookSecret, rawBody, webhookSignature)) {
+      console.error('[Webhook] Missing or invalid signature.');
+      res.status(400).send('Invalid signature');
+      return;
     }
 
     const event = req.body;
-    const eventId = event?.event_id || `${event?.event}_${event?.payload?.payment?.entity?.id}`;
+    const headerEventId = req.headers['x-razorpay-event-id'];
+    const eventId =
+      (typeof headerEventId === 'string' && headerEventId) ||
+      event?.event_id ||
+      `${event?.event}_${event?.payload?.payment?.entity?.id}`;
 
-    // 2. Idempotency Check via processedWebhooks collection
-    const eventRef = db.collection('processedWebhooks').doc(eventId);
-    const eventDoc = await eventRef.get();
-    if (eventDoc.exists) {
-      console.log(`[Webhook] Event ${eventId} already processed.`);
+    // Idempotency check via processedWebhooks collection
+    const eventRef = db.collection('processedWebhooks').doc(String(eventId));
+    if ((await eventRef.get()).exists) {
       res.status(200).json({ status: 'ok', message: 'Event already processed' });
       return;
     }
 
     try {
-      // 3. Handle Supported Events: payment.captured or order.paid
       if (event?.event === 'payment.captured' || event?.event === 'order.paid') {
         const paymentEntity = event?.payload?.payment?.entity;
         const orderId = paymentEntity?.order_id;
         const paymentId = paymentEntity?.id;
-        const amountInPaise = paymentEntity?.amount || 0;
-        const amountInRupees = amountInPaise / 100;
+        const capturedPaise = Number(paymentEntity?.amount) || 0;
 
         if (orderId && paymentId) {
           const paymentDoc = await db.collection('payments').doc(orderId).get();
           if (paymentDoc.exists) {
-            const paymentData = paymentDoc.data();
-            const requestId = paymentData?.requestId;
+            const paymentData = paymentDoc.data() || {};
+            const expectedPaise = Number(paymentData.amountInPaise) || Math.round(Number(paymentData.amount) * 100);
 
-            await processSuccessfulPayment({
-              orderId,
-              paymentId,
-              signature: webhookSignature || 'webhook',
-              requestId,
-              workerId: paymentData?.workerId,
-              amount: amountInRupees || paymentData?.amount,
-            });
+            if (capturedPaise !== expectedPaise) {
+              console.error(`[Webhook] Amount mismatch for ${orderId}: captured ${capturedPaise}, expected ${expectedPaise}.`);
+            } else {
+              await processSuccessfulPayment({
+                orderId,
+                paymentId,
+                signature: 'webhook_verified',
+                requestId: paymentData.requestId,
+                workerId: paymentData.workerId,
+                amount: Number(paymentData.amount) || 0,
+              });
+            }
           }
         }
       }
 
-      // Record event processing for idempotency
       await eventRef.set({
         eventId,
         event: event?.event,
@@ -308,7 +368,7 @@ export const handleRazorpayWebhook = onRequest(
       res.status(200).json({ status: 'success' });
     } catch (err: any) {
       console.error('[Webhook] Error processing webhook event:', err);
-      res.status(500).json({ status: 'error', message: err?.message });
+      res.status(500).json({ status: 'error' });
     }
   }
 );

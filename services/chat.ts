@@ -9,6 +9,7 @@ import { storageService } from './storage';
 import {
   collection,
   doc,
+  getDoc,
   query,
   where,
   orderBy,
@@ -321,7 +322,37 @@ export const chatService = {
       return msgId;
     }
 
-    // Real Firebase write
+    // Real Firebase write. The conversation must exist before its first message,
+    // because security rules only let participants post messages.
+    const convRef = doc(db, 'conversations', conversationId);
+    const convSnap = await getDoc(convRef);
+
+    if (!convSnap.exists()) {
+      await setDoc(convRef, {
+        conversationId,
+        participantIds: [senderId, recipientId],
+        clientId: senderId,
+        providerId: recipientId,
+        clientName: senderName || 'Client',
+        providerName: recipientName || 'Provider',
+        lastMessage: displaySummary,
+        lastMessageAt: serverTimestamp(),
+        lastSenderId: senderId,
+        unreadCountClient: 0,
+        unreadCountProvider: 1,
+        requestId: requestId || null,
+      });
+    } else {
+      // Only update activity fields; participants and roles are fixed at creation.
+      const senderIsClient = convSnap.data().clientId === senderId;
+      await updateDoc(convRef, {
+        lastMessage: displaySummary,
+        lastMessageAt: serverTimestamp(),
+        lastSenderId: senderId,
+        [senderIsClient ? 'unreadCountProvider' : 'unreadCountClient']: increment(1),
+      });
+    }
+
     const messagesCol = collection(db, 'conversations', conversationId, 'messages');
     const msgDoc = await addDoc(messagesCol, {
       conversationId,
@@ -332,26 +363,6 @@ export const chatService = {
       createdAt: serverTimestamp(),
       isRead: false,
     });
-
-    // Update conversation metadata
-    const convRef = doc(db, 'conversations', conversationId);
-    await setDoc(
-      convRef,
-      {
-        conversationId,
-        participantIds: [senderId, recipientId],
-        clientId: senderId,
-        providerId: recipientId,
-        clientName: senderName || 'Client',
-        providerName: recipientName || 'Provider',
-        lastMessage: displaySummary,
-        lastMessageAt: serverTimestamp(),
-        lastSenderId: senderId,
-        unreadCountProvider: increment(1),
-        requestId: requestId || null,
-      },
-      { merge: true }
-    );
 
     return msgDoc.id;
   },

@@ -16,7 +16,7 @@ import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { firestoreService } from '../services/firestore';
 import { db, IS_FIREBASE_ENABLED } from '../services/firebase';
-import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { useAuthStore } from '../store/authStore';
 import { analyticsService } from '../services/analytics';
 
@@ -38,7 +38,11 @@ export default function RatingScreen() {
     try {
       if (IS_FIREBASE_ENABLED) {
         const isWorkerReviewing = role === 'worker';
-        await addDoc(collection(db, 'ratings'), {
+        if (!requestId || !user?.uid) {
+          throw new Error('Missing job reference for this rating.');
+        }
+        // One rating per person per job: the id is fixed, and rules forbid overwriting it.
+        await setDoc(doc(db, 'ratings', `${requestId}_${user.uid}`), {
           requestId: requestId || null,
           providerId: isWorkerReviewing ? user?.uid : (targetUserId || 'mock-worker-uid'),
           clientId: isWorkerReviewing ? (targetUserId || 'mock-client-uid') : (user?.uid || 'mock-client-uid'),

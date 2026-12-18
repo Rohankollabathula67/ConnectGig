@@ -41,6 +41,12 @@ export const aggregateProviderRatings = onDocumentWritten(
       return;
     }
 
+    // Ratings a provider writes about a client must not count toward the provider's own average.
+    const authorId = ratingData.fromUid || ratingData.fromUserId;
+    if (ratingData.role === 'worker' || (authorId && authorId === providerId)) {
+      return;
+    }
+
     const providerRef = db.collection('providers').doc(providerId);
 
     try {
